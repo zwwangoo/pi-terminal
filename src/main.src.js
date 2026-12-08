@@ -51,6 +51,7 @@ let settingsLive = false; // subscribed to SETTINGS_EVENT: the cache is pushed, 
 let settingsVer = 0; // bumped by every pushed value, so a slower read cannot overwrite it
 let settingsCache = { at: 0, value: {} };
 
+const BOOT_ID = require("node:crypto").randomBytes(6).toString("hex");
 const sessions = new Map();
 let seq = 0;
 
@@ -76,23 +77,41 @@ async function activeSession() {
     return null;
   }
 }
-
-// Terminals belong to the host's selected session; the project is the fallback.
-async function currentWorkspace() {
-  const snap = await activeSession();
-  let ws = null;
+async function readWorkspace() {
   try {
-    ws = await pi.workspace.get();
+    return await pi.workspace.get();
   } catch (_) {
     /* no workspace: the relay falls back to home */
+    return null;
   }
-  const key = wsKey(ws, snap && snap.sessionId);
-  // A remote project is never a local directory: its path is a "remote-project:<id>" token and the real
-  // directory lives on the host (ws.remote.path). It must never fall back to a local shell.
-  if (ws && ((typeof ws.path === "string" && ws.path.startsWith(REMOTE_PREFIX)) || ws.remote)) {
-    return { cwd: "", key, remote: { projectPath: ws.path || "", path: (ws.remote && ws.remote.path) || "" } };
+}
+
+function isRemoteWs(ws) {
+  return !!(ws && ((typeof ws.path === "string" && ws.path.startsWith(REMOTE_PREFIX)) || ws.remote));
+}
+
+// Terminals belong to the host's selected session; the project is the fallback.
+// In PI-Desktop >=0.24, session.getActive() returns an atomic {sessionId, projectPath} snapshot that
+// leads workspace.get() during cross-project switches. Position (local vs remote and directory) is
+// derived from that snapshot, never from a lagging workspace.get().
+async function currentWorkspace() {
+  const snap = await activeSession();
+  const sid = snap && typeof snap.sessionId === "string" ? snap.sessionId.trim() : "";
+  if (sid && snap.projectPath !== undefined) {
+    const p = typeof snap.projectPath === "string" ? snap.projectPath.trim() : "";
+    const key = "s:" + sid;
+    const sig = key + "\n" + (p || "∅");
+    if (!p.startsWith(REMOTE_PREFIX)) return { key, sig, cwd: p, remote: null };
+    const ws = await readWorkspace();
+    const rpath = ws && ws.path === p && ws.remote && typeof ws.remote.path === "string" ? ws.remote.path : "";
+    return { key, sig, cwd: "", remote: { projectPath: p, path: rpath } };
   }
-  return { cwd: (ws && ws.path) || "", key, remote: null };
+  const ws = await readWorkspace(); // legacy host or no selected session
+  const key = wsKey(ws, sid);
+  const sig = key + "\n∅";
+  return isRemoteWs(ws)
+    ? { key, sig, cwd: "", remote: { projectPath: ws.path || "", path: (ws.remote && ws.remote.path) || "" } }
+    : { key, sig, cwd: (ws && ws.path) || "", remote: null };
 }
 
 // Shells are tied to conversations now, and the host reports no event when one is deleted, so the
@@ -116,49 +135,62 @@ function evictIdle(keepKey) {
 // once per off -> on change of the tmuxMode switch (with the switch off they stay invisible).
 async function listPayload(cur) {
   const on = await tmuxOn();
+  let curHost = "";
   if (!on) {
     discovered = false;
     remoteDiscovered.clear();
-  } else {
-    if (!discovered) await discoverTmux().catch(() => {});
-    if (cur.remote) {
-      const r = await resolveRemote(cur.remote);
+  } else if (!discovered) {
+    await discoverTmux().catch(() => {});
+  }
+  if (cur.remote && (on || [...sessions.values()].some((s) => s.key === cur.key && s.remote))) {
+    const r = await resolveRemote(cur.remote);
+    if (r.target) {
+      curHost = r.target.hostKey;
       // Never wait for the host longer than the panel can: an unreachable one must not hold up the list.
-      if (r.target) await withinMs(discoverRemoteTmux(r).catch(() => {}), REMOTE_LIST_WAIT_MS);
+      if (on) await withinMs(discoverRemoteTmux(r).catch(() => {}), REMOTE_LIST_WAIT_MS);
     }
   }
+  // Bidirectional locality + hostKey filter for the active conversation's key; sessions of other keys are
+  // left intact so callers inspecting the full map keep working. In a local project remote sessions are
+  // never offered, and in a remote project local sessions (or sessions from a different host) are hidden.
+  const fits = (s) => s.key !== cur.key || (cur.remote
+    ? !!s.remote && (!curHost || s.remote.target.hostKey === curHost)
+    : !s.remote);
   return {
     key: cur.key,
+    sig: cur.sig,
+    bootId: BOOT_ID,
     // New tabs are tmux ones right now (mode on and a tmux binary exists; on a remote host tmux is looked
     // for there, when the tab is opened). The panel uses it to move a conversation that only has plain
     // shells (opened while the mode was off) over to tmux.
     tmuxWanted: on && (cur.remote ? true : !!tmuxBinary()),
     // For a tmux session "exited" means the session is gone, not that this client left: a session
     // detached with the tmux prefix is still alive and gets re-attached.
-    // In a remote project only remote shells belong to the conversation. A local one under the same key is
-    // left over from before the project was remote (or from a plugin version without remote support): it
-    // is not offered, so the panel opens a remote tab instead of silently reattaching to a local shell.
-    // It keeps running until its tab is ended with "end all tmux sessions".
-    sessions: [...sessions.values()].filter((s) => !cur.remote || s.remote || s.key !== cur.key).map((s) => ({
-      id: s.id, key: s.key, exited: s.tmux ? s.gone : s.exited, tmux: !!s.tmux, remote: s.remote ? s.remote.target.label : "",
+    sessions: [...sessions.values()].filter(fits).map((s) => ({
+      id: s.id,
+      key: s.key,
+      exited: s.tmux ? s.gone : s.exited,
+      tmux: !!s.tmux,
+      remote: s.remote ? s.remote.target.label : "",
     })),
   };
 }
 
-// Long-poll for "the selection moved away from `key`": answers the moment it does, or with changed:false
-// after WATCH_HOLD_MS so the panel just asks again. The host's session event wakes it at once; the
-// WATCH_TICK_MS re-read is only the safety net for a host that does not deliver that event. The panel
-// gets the full list back, so it does not need a second round trip to restore the new key's terminals.
+// Long-poll for "the selection moved away from `key`/`sig`": answers the moment it does, or with
+// changed:false after WATCH_HOLD_MS so the panel just asks again. The host's session event wakes it at
+// once; the WATCH_TICK_MS re-read is only the safety net for a host that does not deliver that event. The
+// panel gets the full list back, so it does not need a second round trip to restore the new key's terminals.
 const watchWaiters = [];
 function wakeWatchers() {
   const w = watchWaiters.splice(0);
   for (const fn of w) fn();
 }
-async function watchKey(key) {
+async function watchKey(key, sig) {
   const until = Date.now() + WATCH_HOLD_MS;
   for (;;) {
     const cur = await currentWorkspace();
-    if (cur.key !== key) return { changed: true, ...(await listPayload(cur)) };
+    const moved = cur.key !== key || (typeof sig === "string" && sig !== cur.sig);
+    if (moved) return { changed: true, ...(await listPayload(cur)) };
     const left = until - Date.now();
     if (left <= 0) return { changed: false, ...(await listPayload(cur)) };
     await new Promise((resolve) => {
@@ -620,7 +652,6 @@ function clampDim(v, fallback) {
   return Math.max(2, Math.min(1000, (v | 0) || fallback || 80));
 }
 
-// `remote` is {target, path} for a shell that runs on a remote host over ssh, else null.
 function newSession(id, cwd, key, cols, rows, tmux, remote) {
   return {
     id, proc: null, cwd, key, cols, rows, tmux: !!tmux, remote: remote || null,
@@ -697,10 +728,23 @@ function startRelay(s, cols, rows, spec) {
   });
 }
 
-async function openSession({ cols, rows, key: wantKey }) {
+function assertLocalDir(dir) {
+  if (!dir) return; // empty cwd means a projectless session: relay falls back to home
+  try {
+    if (fs.statSync(dir).isDirectory()) return;
+  } catch (_) {}
+  throw new Error("project directory not available: " + dir);
+}
+
+async function openSession({ cols, rows, key: wantKey, sig: wantSig }) {
   const cur = await currentWorkspace();
+  // If the panel asked for an older conversation or project signature, do not open a terminal under the
+  // wrong host/directory; tell the panel it is stale so watchLoop can resync cleanly.
+  if ((wantKey && wantKey !== cur.key) || (typeof wantSig === "string" && wantSig && wantSig !== cur.sig)) {
+    return { stale: true, key: cur.key, sig: cur.sig };
+  }
   const cwd = cur.cwd;
-  const key = wantKey || cur.key;
+  const key = cur.key;
   evictIdle(key);
   const c = clampDim(cols, 80);
   const r = clampDim(rows, 24);
@@ -713,6 +757,8 @@ async function openSession({ cols, rows, key: wantKey }) {
     const found = await resolveRemote(cur.remote);
     if (found.error) throw new Error(found.error);
     remote = { target: found.target, path: found.path };
+  } else {
+    assertLocalDir(cwd);
   }
   const useTmux = await tmuxOn();
   if (useTmux) {
@@ -728,7 +774,7 @@ async function openSession({ cols, rows, key: wantKey }) {
   const s = newSession(id, cwd || (remote ? remote.path : ""), key, c, r, useTmux, remote);
   sessions.set(id, s);
   startRelay(s, c, r, spec);
-  return { id, cwd: s.cwd, key, gen: 0, tmux: useTmux, remote: remote ? remote.target.label : "" };
+  return { id, cwd: s.cwd, key, sig: cur.sig, bootId: BOOT_ID, gen: 0, tmux: useTmux, remote: remote ? remote.target.label : "" };
 }
 
 function need(id) {
@@ -1109,7 +1155,7 @@ async function onPanelInvoke(channel, p) {
         const cols = clampDim(p.cols, s.cols), rows = clampDim(p.rows, s.rows);
         startRelay(s, cols, rows, s.remote ? remoteSpec(s.remote, s.id, "", false) : tmuxSpec(s.id, "", false));
         s.lastPollAt = Date.now();
-        return { replay: "", gen: s.gen, nextSeq: s.ring.nextSeq, tmux: true };
+        return { replay: "", gen: s.gen, nextSeq: s.ring.nextSeq, tmux: true, bootId: BOOT_ID };
       }
       // A new reader starts at the oldest retained output: the replay below carries everything the
       // ring still holds, and nextSeq says where to resume so no output is served twice.
@@ -1122,12 +1168,13 @@ async function onPanelInvoke(channel, p) {
         replay: Buffer.concat(r.chunks.map((c) => c.bytes)).toString("base64"),
         gen: s.gen,
         nextSeq: r.nextSeq,
+        bootId: BOOT_ID,
       };
     }
     case "term.list":
       return listPayload(await currentWorkspace());
     case "term.watch":
-      return watchKey(p.key);
+      return watchKey(p.key, p.sig);
     case "term.write": {
       const s = need(p.id);
       if (!s.exited && s.proc && typeof p.data === "string") s.proc.stdin.write(Buffer.from(p.data, "utf8"));
@@ -1197,7 +1244,8 @@ async function onLoad() {
     if (typeof pi !== "undefined" && pi.events && typeof pi.events.on === "function") {
       pi.events.on(SETTINGS_EVENT, onSettingsChanged);
       // The host sends the session event to this process only (panels never get it): it just wakes
-      // term.watch, which then re-reads the selection itself.
+      // term.watch, which then re-reads the selection itself. Note that activeTurn transitions (turn
+      // start / end) also fire this event, which is a harmless no-op wake when key and sig are unchanged.
       pi.events.on(SESSION_EVENT, wakeWatchers);
       settingsLive = true;
     }

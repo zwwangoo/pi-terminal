@@ -68,12 +68,13 @@ const calls = () => {
   return fs.readFileSync(LOG, "utf8").split("--call\n").filter(Boolean).map((c) => c.replace(/\n$/, "").split("\n"));
 };
 
-let WS, SETTINGS = {};
+let WS, SNAP = null, SETTINGS = {};
 function load() {
   delete require.cache[MAIN];
   delete require.cache[path.join(path.dirname(MAIN), "ring-buffer.js")];
   global.pi = {
     workspace: { get: async () => WS },
+    session: { getActive: async () => SNAP },
     plugin: { getSettings: async () => SETTINGS },
     commands: { register: async () => ({ ok: true }) },
   };
@@ -209,25 +210,88 @@ const rejects = async (p) => { try { await p; return null; } catch (e) { return 
   l = await m.onPanelInvoke("term.list");
   check("preflight: no tab was left behind", l.sessions.length === 0, JSON.stringify(l.sessions));
 
-  // ---- a local shell left under the key of a remote project is not offered ----
+  // ---- bidirectional + hostKey filtering under the same session key ----
   writeHosts(HOSTS);
-  writeGroups([group("zzz", "ssh-alpha", plainDir)]);
+  writeGroups([group("zzz", "ssh-alpha", plainDir), group("yyy", "ssh-beta", plainDir)]);
   SETTINGS = {};
   m = load();
   await m.onLoad();
+  // Open 1 local, 1 Alpha, 1 Beta under the same conversation key (s:mix1), plus 1 session on another key
   WS = { path: plainDir };
-  const stale = await m.onPanelInvoke("term.open", { cols: 80, rows: 24, key: "r:remote-project:zzz" });
-  check("stale: local shell under the remote project's key was opened", !stale.remote);
+  SNAP = { sessionId: "mix1", projectPath: plainDir };
+  const mixLocal = await m.onPanelInvoke("term.open", { cols: 80, rows: 24 });
   WS = { path: "remote-project:zzz", remote: { path: plainDir } };
+  SNAP = { sessionId: "mix1", projectPath: "remote-project:zzz" };
+  const mixAlpha = await m.onPanelInvoke("term.open", { cols: 80, rows: 24 });
+  WS = { path: "remote-project:yyy", remote: { path: plainDir } };
+  SNAP = { sessionId: "mix1", projectPath: "remote-project:yyy" };
+  const mixBeta = await m.onPanelInvoke("term.open", { cols: 80, rows: 24 });
+  WS = { path: plainDir };
+  SNAP = { sessionId: "other1", projectPath: plainDir };
+  const otherLocal = await m.onPanelInvoke("term.open", { cols: 80, rows: 24 });
+  // When current project is local -> only mixLocal (and other1's session) is offered; no remote sessions for mix1
+  SNAP = { sessionId: "mix1", projectPath: plainDir };
   l = await m.onPanelInvoke("term.list");
-  check("stale: not offered while the project is remote", !l.sessions.some((s) => s.id === stale.id), JSON.stringify(l.sessions));
-  const fresh = await m.onPanelInvoke("term.open", { cols: 80, rows: 24 });
+  const mixIdsLocal = l.sessions.filter((s) => s.key === "s:mix1").map((s) => s.id);
+  check("filter: local project hides remote sessions of same key, keeps other keys", mixIdsLocal.length === 1 && mixIdsLocal[0] === mixLocal.id && l.sessions.some((s) => s.id === otherLocal.id), JSON.stringify(l.sessions));
+  // When current project is Alpha -> only mixAlpha, with hostKey="ssh-alpha"
+  SNAP = { sessionId: "mix1", projectPath: "remote-project:zzz" };
   l = await m.onPanelInvoke("term.list");
-  check("stale: the remote tab is the only one offered", l.sessions.length === 1 && l.sessions[0].id === fresh.id && l.sessions[0].remote === "Alpha", JSON.stringify(l.sessions));
-  await m.onPanelInvoke("term.close", { id: fresh.id });
-  await m.onPanelInvoke("term.close", { id: stale.id });
+  const mixAlphaList = l.sessions.filter((s) => s.key === "s:mix1");
+  check("filter: remote Alpha hides local & Beta sessions", mixAlphaList.length === 1 && mixAlphaList[0].id === mixAlpha.id && mixAlphaList[0].remote === "Alpha", JSON.stringify(mixAlphaList));
+  // When binding cannot be read -> remote sessions for that key are preserved (not hidden)
+  SNAP = { sessionId: "mix1", projectPath: "remote-project:unbound-keep" };
+  l = await m.onPanelInvoke("term.list");
+  const mixUnbound = l.sessions.filter((s) => s.key === "s:mix1").map((s) => s.id);
+  check("filter: unreadable binding keeps existing remote sessions for the key", mixUnbound.includes(mixAlpha.id) && mixUnbound.includes(mixBeta.id) && !mixUnbound.includes(mixLocal.id), JSON.stringify(mixUnbound));
+  for (const x of [mixLocal, mixAlpha, mixBeta, otherLocal]) await m.onPanelInvoke("term.close", { id: x.id });
   await m.onUnload();
 
+  // ---- lagging workspace.get() races (the exact cross-project switch bug) ----
+  writeHosts(HOSTS);
+  writeGroups([group("g1", "ssh-alpha", plainDir), group("g2", "ssh-beta", plainDir)]);
+  SETTINGS = {};
+  m = load();
+  await m.onLoad();
+  // Remote -> Local: ws is still remote Alpha, snapshot is already local plainDir -> must open local with 0 ssh calls
+  WS = { path: "remote-project:g1", remote: { path: plainDir } };
+  SNAP = { sessionId: "r2l", projectPath: plainDir };
+  const sshBeforeR2L = calls().length;
+  const oR2L = await m.onPanelInvoke("term.open", { cols: 80, rows: 24 });
+  check("race remote->local: opens local shell, zero ssh calls", calls().length === sshBeforeR2L && oR2L.remote === "" && oR2L.cwd === plainDir && oR2L.key === "s:r2l", JSON.stringify(oR2L));
+  await m.onPanelInvoke("term.close", { id: oR2L.id });
+  // Local -> Remote: ws is still local plainDir, snapshot is remote-project:g1 -> opens on Alpha using binding dir
+  WS = { path: plainDir };
+  SNAP = { sessionId: "l2r", projectPath: "remote-project:g1" };
+  const oL2R = await m.onPanelInvoke("term.open", { cols: 80, rows: 24 });
+  check("race local->remote: opens on Alpha from binding even while ws is local", oL2R.remote === "Alpha" && oL2R.cwd === plainDir && oL2R.key === "s:l2r", JSON.stringify(oL2R));
+  await m.onPanelInvoke("term.close", { id: oL2R.id });
+  // Local -> Remote with unreadable binding and lagging ws -> error, no local fallback, no session left
+  WS = { path: plainDir };
+  SNAP = { sessionId: "l2r-bad", projectPath: "remote-project:no-such-binding" };
+  e = await rejects(m.onPanelInvoke("term.open", { cols: 80, rows: 24 }));
+  l = await m.onPanelInvoke("term.list");
+  check("race local->remote unbound: errors cleanly with no local fallback", e && /cannot tell which remote host/.test(e) && l.sessions.length === 0, String(e));
+  // Projectless session (projectPath === null) while ws is remote -> local home shell, 0 ssh calls
+  WS = { path: "remote-project:g1", remote: { path: plainDir } };
+  SNAP = { sessionId: "projless", projectPath: null };
+  const sshBeforeNull = calls().length;
+  const oNull = await m.onPanelInvoke("term.open", { cols: 80, rows: 24 });
+  check("projectless session: home shell, no ssh even when ws is remote", calls().length === sshBeforeNull && oNull.key === "s:projless" && oNull.remote === "" && oNull.cwd === "", JSON.stringify(oNull));
+  await m.onPanelInvoke("term.close", { id: oNull.id });
+  // killAllTmux with lagging ws: ws points to Alpha, snapshot points to Beta -> kill-server goes to Beta, not Alpha
+  const cmdsKill = new Map();
+  m = load();
+  global.pi.commands.register = async (cmd) => { cmdsKill.set(cmd.id, cmd); return { ok: true }; };
+  await m.onLoad();
+  WS = { path: "remote-project:g1", remote: { path: plainDir } };
+  SNAP = { sessionId: "kill1", projectPath: "remote-project:g2" };
+  const callsBeforeKill = calls().length;
+  await cmdsKill.get("local.terminal.killTmux").run();
+  const killCalls = calls().slice(callsBeforeKill);
+  check("killAllTmux: targets snapshot host (Beta), never lagging ws host (Alpha)", killCalls.some((cc) => cc.includes("bob@beta.example") && cc.some((x) => x.includes("kill-server"))) && !killCalls.some((cc) => cc.includes("alice@alpha.example")), JSON.stringify(killCalls));
+  await m.onUnload();
+  SNAP = null;
   // ---- a local project is untouched ----
   m = load();
   await m.onLoad();

@@ -7,6 +7,10 @@
   var tabs = []; // {id, gen, term, fit, el, btn, alive, pending, sending}
   var active = null;
   var curKey = ""; // key (conversation, else project) the visible tabs belong to, as the backend reports it
+  var curSig = ""; // key + projectPath signature, so a projectPath change on the same session still triggers enter()
+  var curBoot = ""; // backend process bootId: a reload invalidates parked tabs so they re-attach cleanly
+  var epoch = 0; // bumped on every enter() so in-flight opens from an earlier conversation are dropped
+  var entering = false; // true while enter() is reconciling tabs; avoids a duplicate newTab() from closeTab()
   var groups = {}; // key -> { tabs, active, at }: other conversations' terminals, kept off screen
   var MAX_GROUPS = 6;
   function allTabs() {
@@ -209,7 +213,7 @@
     m.title = (active.remote ? L.remoteTip + active.remote + (active.tmux ? "; " : "") : "") + (active.tmux ? L.tmuxTip + active.id : "");
   }
 
-  function makeTab(id, replayB64, gen, nextSeq, isTmux, remote) {
+  function makeTab(id, replayB64, gen, nextSeq, isTmux, remote, bootId) {
     var el = document.createElement("div");
     el.className = "term";
     hostEl.appendChild(el);
@@ -281,7 +285,7 @@
     btn.appendChild(x);
     tabsEl.insertBefore(btn, document.getElementById("add"));
 
-    var t = { id: id, tmux: !!isTmux, remote: remote || "", gen: gen | 0, nextSeq: nextSeq | 0, term: term, fit: fit, el: el, btn: btn, alive: true, pending: "", sending: false, link: "" };
+    var t = { id: id, bootId: bootId || curBoot, tmux: !!isTmux, remote: remote || "", gen: gen | 0, nextSeq: nextSeq | 0, term: term, fit: fit, el: el, btn: btn, alive: true, pending: "", sending: false, link: "" };
     tabs.push(t);
     btn.addEventListener("click", function (ev) {
       if (ev.target === x) closeTab(t); else activate(t);
@@ -324,6 +328,7 @@
       t.detached = false;
       t.gen = a.gen;
       t.nextSeq = a.nextSeq;
+      if (a.bootId) t.bootId = a.bootId;
       t.alive = true;
       t.btn.classList.remove("dead");
       t.term.reset();
@@ -426,16 +431,20 @@
   }
 
   async function newTab() {
+    var e0 = epoch, k0 = curKey, s0 = curSig;
     var size = estimateSize();
     try {
-      var r = await invoke("term.open", { cols: size.cols, rows: size.rows, key: curKey });
-      var t = makeTab(r.id, null, r.gen, r.nextSeq, r.tmux, r.remote);
+      var r = await invoke("term.open", { cols: size.cols, rows: size.rows, key: k0, sig: s0 });
+      if ((r && r.stale) || e0 !== epoch) return;
+      var t = makeTab(r.id, null, r.gen, r.nextSeq, r.tmux, r.remote, r.bootId || curBoot);
       activate(t);
       await new Promise(function (res) { requestAnimationFrame(res); });
+      if (e0 !== epoch) return;
       refit(t);
       pollLoop(t);
       setStatus("");
     } catch (e) {
+      if (e0 !== epoch) return;
       setStatus(L.startFail + (e && e.message || e));
     }
   }
@@ -465,7 +474,7 @@
     }
     tabs.splice(i, 1);
     updateChrome();
-    if (!tabs.length) newTab();
+    if (!tabs.length) { if (!entering) newTab(); }
     else if (active === t) activate(tabs[tabs.length - 1]);
   }
 
@@ -503,65 +512,72 @@
 
   // Show the terminals of the key the backend reports (`l` is a term.list / term.watch answer).
   async function enter(l) {
-    park();
-    curKey = l.key;
-    var live = {};
-    l.sessions.forEach(function (s) { if (!s.exited && s.key === l.key) live[s.id] = s; });
-    var g = groups[l.key];
-    var preferred = null;
-    if (g) {
-      delete groups[l.key];
-      // A cached tab stays if its session is still alive and the tab can be used: reading, or a tmux tab
-      // whose client left (prefix + d) and waits for Enter. Anything else is released and, if its session
-      // lives on, attached afresh below.
-      var keep = [], drop = [];
-      g.tabs.forEach(function (t) { (live[t.id] && (t.alive || t.detached) ? keep : drop).push(t); });
-      disposeTabs(drop);
-      tabs = keep;
-      keep.forEach(function (t) {
-        t.parked = false;
-        t.btn.style.display = "";
-        if (t.alive) pollLoop(t);
-      });
-      if (keep.indexOf(g.active) >= 0) preferred = g.active;
+    epoch++;
+    entering = true;
+    try {
+      park();
+      curKey = l.key;
+      curSig = l.sig || "";
+      curBoot = l.bootId || "";
+      var live = {};
+      l.sessions.forEach(function (s) { if (!s.exited && s.key === l.key) live[s.id] = s; });
+      var g = groups[l.key];
+      var preferred = null;
+      if (g) {
+        delete groups[l.key];
+        // A cached tab stays only if its session is still in the backend's filtered list, came from the
+        // same backend process (a plugin reload invalidates parked/visible tabs so they re-attach and
+        // repaint), and is still alive or detached.
+        var keep = [], drop = [];
+        g.tabs.forEach(function (t) {
+          var usable = live[t.id] && t.bootId === curBoot && (t.alive || t.detached);
+          (usable ? keep : drop).push(t);
+        });
+        disposeTabs(drop);
+        tabs = keep;
+        keep.forEach(function (t) {
+          t.parked = false;
+          t.btn.style.display = "";
+          if (t.alive) pollLoop(t);
+        });
+        if (keep.indexOf(g.active) >= 0) preferred = g.active;
+      }
+      var have = {};
+      tabs.forEach(function (t) { have[t.id] = true; });
+      for (var id in live) {
+        if (have[id]) continue;
+        try {
+          var size = estimateSize();
+          var a = await invoke("term.attach", { id: id, cols: size.cols, rows: size.rows });
+          var t2 = makeTab(id, a.replay, a.gen, a.nextSeq, live[id].tmux, live[id].remote, a.bootId || curBoot);
+          pollLoop(t2);
+        } catch (e) {}
+      }
+      updateChrome();
+      // tmuxMode was switched on after this conversation's shells were opened: they stay (they may be running
+      // something), but it gets a tmux tab too, and the panel lands on a tmux tab, not on an older plain
+      // shell that sits first.
+      var tmuxWanted = !!l.tmuxWanted;
+      var firstTmux = tabs.filter(function (t) { return t.tmux; })[0];
+      // Do not await newTab(): remote preflight can take seconds and must not block watchLoop from
+      // noticing further conversation switches. newTab() guards itself with epoch + key/sig.
+      if (!tabs.length || (tmuxWanted && !firstTmux)) { newTab(); return; }
+      var pick = preferred || tabs[0];
+      if (tmuxWanted && !pick.tmux) pick = firstTmux;
+      activate(pick);
+    } finally {
+      entering = false;
     }
-    var have = {};
-    tabs.forEach(function (t) { have[t.id] = true; });
-    for (var id in live) {
-      if (have[id]) continue;
-      try {
-        var size = estimateSize();
-        var a = await invoke("term.attach", { id: id, cols: size.cols, rows: size.rows });
-        var t2 = makeTab(id, a.replay, a.gen, a.nextSeq, live[id].tmux, live[id].remote);
-        pollLoop(t2);
-      } catch (e) {}
-    }
-    updateChrome();
-    // tmuxMode was switched on after this conversation's shells were opened: they stay (they may be running
-    // something), but it gets a tmux tab too, and the panel lands on a tmux tab, not on an older plain
-    // shell that sits first.
-    var tmuxWanted = !!l.tmuxWanted;
-    var firstTmux = tabs.filter(function (t) { return t.tmux; })[0];
-    if (!tabs.length || (tmuxWanted && !firstTmux)) { await newTab(); return; }
-    var pick = preferred || tabs[0];
-    if (tmuxWanted && !pick.tmux) pick = firstTmux;
-    activate(pick);
   }
 
-  async function restore() {
-    var l = null;
-    try { l = await invoke("term.list"); } catch (e) {}
-    if (l) await enter(l); else await newTab();
-  }
-
-  // Follow the host's selected conversation. term.watch is a long poll that the backend answers the moment
-  // the selection moves (it hears the host's session event; the panel itself is never sent one), and its
-  // answer already carries the terminal list, so a switch is one round trip.
+  // Follow the host's selected conversation (and also boot the first screen, since initial curKey === "").
+  // term.watch answers the moment key/sig moves or after WATCH_HOLD_MS; a new bootId (plugin reload)
+  // also re-enters so both visible and parked tmux tabs re-attach to the new backend process.
   async function watchLoop() {
     for (;;) {
       try {
-        var r = await invoke("term.watch", { key: curKey });
-        if (r.changed) await enter(r);
+        var r = await invoke("term.watch", { key: curKey, sig: curSig });
+        if (r.changed || (r.bootId && r.bootId !== curBoot)) await enter(r);
       } catch (e) {
         await new Promise(function (res) { setTimeout(res, 500); });
       }
@@ -762,7 +778,7 @@
     if (bridge.on) bridge.on("appearance:changed", applyAppearance);
     invoke("app.getAppearance").then(applyAppearance).catch(function () {});
     // Settings first, so the first terminal already opens with the user's font instead of flashing the default.
-    // Once the first screen is up, watchLoop follows the host's selected session for as long as the panel lives.
-    refreshSettings().then(restore).then(watchLoop);
+    // watchLoop loads the first screen (initial curKey === "") and keeps following selection & backend reloads.
+    refreshSettings().then(watchLoop);
   }
 })();

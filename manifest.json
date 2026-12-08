@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "local.terminal",
   "name": "Terminal",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Embedded interactive terminal (xterm.js + PTY) for the work panel. Opens a login shell in the current workspace (over ssh for remote projects).",
   "author": "local",
   "license": "MIT",

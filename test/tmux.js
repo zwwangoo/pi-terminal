@@ -206,6 +206,21 @@ async function readUntil(m, id, gen, re, ms = 8000) {
     await m.onPanelInvoke("term.close", { id: t.id });
     await m.onUnload();
   }
+
+  // ---- reload bootId: fresh backend process issues a new bootId so panels re-attach ----
+  SETTINGS = { tmuxMode: true };
+  m = load();
+  await m.onLoad();
+  const hr = await m.onPanelInvoke("term.open", { cols: 100, rows: 30 });
+  await m.onPanelInvoke("term.write", { id: hr.id, data: "echo HR_READY\r" });
+  await readUntil(m, hr.id, 0, /HR_READY/);
+  await m.onUnload();
+  m = load();
+  await m.onLoad();
+  const hl = await m.onPanelInvoke("term.list");
+  check("reload: fresh backend issues a new bootId", !!hr.bootId && !!hl.bootId && hl.bootId !== hr.bootId, `${hr.bootId} -> ${hl.bootId}`);
+  await m.onPanelInvoke("term.close", { id: hr.id });
+  await m.onUnload();
 })().catch((e) => { ok = false; console.log("FAIL exception", e && e.stack || e); }).finally(() => {
   tm("kill-server");
   fs.rmSync(dirA, { recursive: true, force: true });

@@ -1,4 +1,6 @@
 // Drives local.terminal/main.js exactly the way the host would: via onPanelInvoke, with a mocked `pi`.
+const fs = require("fs");
+const os = require("os");
 const path = require("path");
 global.pi = {
   workspace: { get: async () => ({ path: process.argv[2] || process.env.HOME }) },
@@ -205,23 +207,24 @@ async function readUntil(id, re, ms = 8000) {
 
   // per-conversation binding: with a selected session the key is the session, whatever the project is;
   // when the host cannot name one, the project key from above applies again.
-  const defWs = async () => ({ path: process.argv[2] || process.env.HOME, projectId: "projS" });
+  const defDir = process.argv[2] || process.env.HOME;
+  const defWs = async () => ({ path: defDir, projectId: "projS" });
   global.pi.workspace.get = defWs;
-  let activeSnap = { sessionId: "sess1", projectPath: "/tmp", activeTurn: null };
+  let activeSnap = { sessionId: "sess1", projectPath: defDir, activeTurn: null };
   global.pi.session = { getActive: async () => activeSnap };
   const sa = await inv("term.open", { cols: 80, rows: 24 });
-  activeSnap = { sessionId: "sess2", projectPath: "/tmp", activeTurn: null };
+  activeSnap = { sessionId: "sess2", projectPath: defDir, activeTurn: null };
   const sb = await inv("term.open", { cols: 80, rows: 24 });
   const sb2 = await inv("term.open", { cols: 80, rows: 24 });
   check("session: open tags terminal with the session key", sa.key === "s:sess1" && sb.key === "s:sess2" && sb2.key === "s:sess2", `${sa.key} ${sb.key} ${sb2.key}`);
-  check("session: cwd stays the workspace path", sa.cwd === (process.argv[2] || process.env.HOME), sa.cwd);
+  check("session: cwd stays the workspace path", sa.cwd === defDir, sa.cwd);
   const l2 = await inv("term.list");
   check("session: list reports the active session and only its terminals", l2.key === "s:sess2" && idsFor(l2).length === 2 && idsFor(l2).includes(sb.id) && idsFor(l2).includes(sb2.id), JSON.stringify({ k: l2.key, ids: idsFor(l2) }));
-  activeSnap = { sessionId: "sess1", projectPath: "/tmp", activeTurn: null };
+  activeSnap = { sessionId: "sess1", projectPath: defDir, activeTurn: null };
   const l1 = await inv("term.list");
   check("session: switching the active session switches the list", l1.key === "s:sess1" && idsFor(l1).length === 1 && idsFor(l1)[0] === sa.id, JSON.stringify({ k: l1.key, ids: idsFor(l1) }));
   // a brand-new conversation starts with no terminals of its own
-  activeSnap = { sessionId: "sess3", projectPath: "/tmp", activeTurn: null };
+  activeSnap = { sessionId: "sess3", projectPath: defDir, activeTurn: null };
   const l3 = await inv("term.list");
   check("session: a new conversation has no terminals yet", l3.key === "s:sess3" && idsFor(l3).length === 0, JSON.stringify(idsFor(l3)));
   // no usable session -> project binding
@@ -231,10 +234,15 @@ async function readUntil(id, re, ms = 8000) {
   global.pi.session.getActive = async () => null;
   const ln = await inv("term.list");
   check("session: no selected session falls back to the project key", ln.key === "p:projS", ln.key);
+  // legacy host: session snapshot without projectPath field still uses ws
+  global.pi.session.getActive = async () => ({ sessionId: "leg1" });
+  const oLeg = await inv("term.open", { cols: 80, rows: 24 });
+  check("session: legacy snapshot without projectPath uses workspace.get", oLeg.key === "s:leg1" && oLeg.cwd === defDir, JSON.stringify(oLeg));
+  await inv("term.close", { id: oLeg.id });
   for (const x of [sa, sb, sb2]) await inv("term.close", { id: x.id });
 
-  // term.watch: a long poll that answers when the selection leaves the key the panel shows
-  activeSnap = { sessionId: "w1", projectPath: "/tmp", activeTurn: null };
+  // term.watch: a long poll that answers when the selection leaves the key/sig the panel shows
+  activeSnap = { sessionId: "w1", projectPath: defDir, activeTurn: null };
   global.pi.session.getActive = async () => activeSnap;
   let wt0 = Date.now();
   const w0 = await inv("term.watch", { key: "s:other" });
@@ -243,11 +251,14 @@ async function readUntil(id, re, ms = 8000) {
   const w1 = await inv("term.watch", { key: "s:w1" });
   const held = Date.now() - wt0;
   check("watch: an unchanged key is held ~1.2s, then changed:false", w1.changed === false && held >= 1100 && held < 1800, `${held}ms`);
+  // same key, different projectPath -> sig change triggers changed:true at once
+  const wSig = await inv("term.watch", { key: "s:w1", sig: "s:w1\n∅" });
+  check("watch: same key with changed sig answers changed:true", wSig.changed === true && wSig.key === "s:w1" && wSig.sig === "s:w1\n" + defDir, JSON.stringify({ changed: wSig.changed, sig: wSig.sig }));
   // the tick (host without the session event) notices a switch within ~300ms
   wt0 = Date.now();
-  const pend = inv("term.watch", { key: "s:w1" });
+  const pend = inv("term.watch", { key: "s:w1", sig: wSig.sig });
   await sleep(100);
-  activeSnap = { sessionId: "w2", projectPath: "/tmp", activeTurn: null };
+  activeSnap = { sessionId: "w2", projectPath: defDir, activeTurn: null };
   const w2 = await pend;
   check("watch: a switch is noticed by the tick alone", w2.changed === true && w2.key === "s:w2" && Date.now() - wt0 < 500, `${Date.now() - wt0}ms`);
   // with the host's session event the same switch is answered at once, no waiting for the tick
@@ -257,37 +268,67 @@ async function readUntil(id, re, ms = 8000) {
   await m.onLoad();
   check("watch: onLoad subscribes to the session event", evl.size === 1, "listeners=" + evl.size);
   wt0 = Date.now();
-  const pend2 = inv("term.watch", { key: "s:w2" });
+  const pend2 = inv("term.watch", { key: "s:w2", sig: w2.sig });
   await sleep(50);
-  activeSnap = { sessionId: "w3", projectPath: "/tmp", activeTurn: null };
-  for (const h of [...evl]) h({ sessionId: "w3" });
+  activeSnap = { sessionId: "w3", projectPath: defDir, activeTurn: null };
+  for (const h of [...evl]) { h(null); h({ sessionId: "w3", projectPath: defDir }); }
   const w3 = await pend2;
-  check("watch: the session event answers at once", w3.changed === true && w3.key === "s:w3" && Date.now() - wt0 < 200, `${Date.now() - wt0}ms`);
+  check("watch: the session event answers at once (null or snapshot payload)", w3.changed === true && w3.key === "s:w3" && Date.now() - wt0 < 200, `${Date.now() - wt0}ms`);
   await m.onUnload();
   check("watch: unload unsubscribes from the session event", evl.size === 0, "listeners=" + evl.size);
   global.pi.events = prevEvents;
-  // open honours the key the panel is showing, even if the selection moved between the click and the call
-  activeSnap = { sessionId: "w9", projectPath: "/tmp", activeTurn: null };
-  const ok1 = await inv("term.open", { cols: 80, rows: 24, key: "s:w1" });
-  check("open: the panel's key wins over a selection that moved", ok1.key === "s:w1", ok1.key);
-  await inv("term.close", { id: ok1.id });
+  // open rejects stale key / sig instead of mis-tagging the current conversation's terminal
+  activeSnap = { sessionId: "w9", projectPath: defDir, activeTurn: null };
+  const staleKey = await inv("term.open", { cols: 80, rows: 24, key: "s:w1" });
+  check("open: stale key returns {stale:true} without creating a session", staleKey.stale === true && !staleKey.id && staleKey.key === "s:w9", JSON.stringify(staleKey));
+  const staleSig = await inv("term.open", { cols: 80, rows: 24, key: "s:w9", sig: "s:w9\n/other" });
+  check("open: stale sig returns {stale:true} without creating a session", staleSig.stale === true && !staleSig.id && staleSig.sig === "s:w9\n" + defDir, JSON.stringify(staleSig));
+  const openEmptyKey = await inv("term.open", { cols: 80, rows: 24, key: "" });
+  check("open: empty key still opens under current session", !openEmptyKey.stale && openEmptyKey.key === "s:w9" && openEmptyKey.sig === "s:w9\n" + defDir, JSON.stringify(openEmptyKey));
+  await inv("term.close", { id: openEmptyKey.id });
 
+  // lagging workspace.get(): local A -> local B must open in B immediately, without waiting on or reading ws
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-a-"));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-b-"));
+  let wsReads = 0;
+  global.pi.workspace.get = async () => { wsReads++; return { path: dirA }; };
+  activeSnap = { sessionId: "lag1", projectPath: dirB, activeTurn: null };
+  const lt0 = Date.now();
+  const lLag = await inv("term.list");
+  const wLag = await inv("term.watch", { key: "s:other" });
+  const oLag = await inv("term.open", { cols: 80, rows: 24 });
+  check("lagging ws: list/watch/open use snapshot B directly, 0 ws reads and fast", wsReads === 0 && Date.now() - lt0 < 500 && lLag.key === "s:lag1" && wLag.changed === true && oLag.cwd === dirB, `wsReads=${wsReads} ${Date.now() - lt0}ms cwd=${oLag.cwd}`);
+  await inv("term.close", { id: oLag.id });
+  // local directory validation: missing projectPath is rejected, never silently home
+  activeSnap = { sessionId: "bad1", projectPath: path.join(dirA, "no-such-dir"), activeTurn: null };
+  let badErr = null;
+  try { await inv("term.open", { cols: 80, rows: 24 }); } catch (e) { badErr = String(e.message || e); }
+  check("local dir check: missing directory is rejected", badErr && /project directory not available/.test(badErr), String(badErr));
+  // concurrent opens on the same key both succeed cleanly
+  activeSnap = { sessionId: "conc1", projectPath: dirA, activeTurn: null };
+  const [ca, cb] = await Promise.all([inv("term.open", { cols: 80, rows: 24 }), inv("term.open", { cols: 80, rows: 24 })]);
+  check("concurrent open: two opens on same key both succeed with distinct ids", ca.id && cb.id && ca.id !== cb.id && ca.key === "s:conc1" && cb.key === "s:conc1", JSON.stringify([ca.id, cb.id]));
+  await inv("term.close", { id: ca.id });
+  await inv("term.close", { id: cb.id });
+  fs.rmSync(dirA, { recursive: true, force: true });
+  fs.rmSync(dirB, { recursive: true, force: true });
   // idle cap: deleting a conversation sends no event, so the oldest untouched shell makes room past 32
+  global.pi.workspace.get = defWs;
   activeSnap = null;
   global.pi.session.getActive = async () => activeSnap;
   const many = [];
   for (let i = 0; i < 32; i++) {
-    activeSnap = { sessionId: "ev" + i, projectPath: "/tmp", activeTurn: null };
+    activeSnap = { sessionId: "ev" + i, projectPath: defDir, activeTurn: null };
     many.push(await inv("term.open", { cols: 80, rows: 24 }));
   }
   await inv("term.poll", { id: many[1].id, gen: 0 }); // ev1 was read recently, so ev0 is the idlest
-  activeSnap = { sessionId: "evNew", projectPath: "/tmp", activeTurn: null };
+  activeSnap = { sessionId: "evNew", projectPath: defDir, activeTurn: null };
   const fresh = await inv("term.open", { cols: 80, rows: 24 });
   const liveIds = (await inv("term.list")).sessions.filter((s) => !s.exited).map((s) => s.id);
   check("session cap: the idlest shell is recycled for the new one", liveIds.length === 32 && !liveIds.includes(many[0].id) && liveIds.includes(many[1].id) && liveIds.includes(fresh.id), `live=${liveIds.length}`);
   for (const x of [...many.slice(1), fresh]) await inv("term.close", { id: x.id });
   delete global.pi.session;
-  global.pi.workspace.get = async () => ({ path: process.argv[2] || process.env.HOME });
+  global.pi.workspace.get = async () => ({ path: defDir });
 
   // second session + close kills process
   const o2 = await inv("term.open", { cols: 80, rows: 24 });
